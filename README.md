@@ -1,25 +1,26 @@
 # INTRODUCTION
 
-This server acts as a middleware between clients (an ESP32, a laptop simulator, or anything that speaks the packet format) and AI models for STT, LLM, and TTS.
+This server acts as a middleware between clients (an ESP32 over Wi-Fi or USB serial, a laptop simulator, or anything that speaks the packet format) and AI models for STT, LLM, and TTS.
 
-- It receives UDP datagrams from the client on port `8000`.
+- It receives UDP datagrams from the client on port `8000` (directly over LAN/Wi-Fi, or relayed locally via `usb_bridge.py`).
 - Stores incoming audio in a pooled buffer and reads audio bytes in place.
 - Filters out silence using RMS energy detection with a rolling pre-roll buffer to keep word onsets from getting clipped.
 - Wraps the speech in a 44-byte WAV header and sends it to the STT provider.
 - Sends the transcribed text to Gemini to get a spoken-style response and a mood/music tag.
 - Strips the mood tag, sends clean text to TTS, and sends the mood + caption text to the client OLED.
-- Streams generated speech audio back to the client over UDP.
+- Streams generated speech audio back to the client over UDP (or USB bridge).
 - Streams local MP3/FLAC tracks decoded in real-time via `ffmpeg` when asked for music or a specific vibe.
 
 ### Status
 - [x] Packed binary UDP protocol (C + Go)
+- [x] Framed USB serial transport + Python UDP bridge (`921600` baud + CRC-16) for zero-Wi-Fi operation
 - [x] Go UDP server with buffer reuse (`sync.Pool`) and RMS silence detection
 - [x] VAD pre-roll buffer to prevent chopped speech onsets
 - [x] Swappable STT / TTS providers (Gemini, Groq/OpenAI cloud, or local `whisper.cpp` + Piper)
 - [x] Dynamic I2S sample rate switching over the air (16k / 22.05k / 24k / 44.1k)
 - [x] Laptop mic simulator (`cmd/mockmic`)
 - [x] ESP32 I2S mic/speaker firmware (INMP441 + MAX98357A + 0.96" SSD1306 OLED)
-- [x] Sharp 3D procedural eye engine with live Wi-Fi telemetry and curiosity scaling
+- [x] Sharp 3D procedural eye engine with live telemetry and curiosity scaling
 - [x] Networked MP3/FLAC music streaming (real-time ffmpeg decode + vibe-matching)
 - [x] Hardware push-to-talk & music kill switch (built-in BOOT button on GPIO 0)
 
@@ -29,6 +30,7 @@ This server acts as a middleware between clients (an ESP32, a laptop simulator, 
 - Go (1.22+)
 - `ffmpeg` (required for real-time music streaming)
 - `GEMINI_API_KEY` (the server will prompt for this on first run if missing)
+- Python 3 + `pyserial` (required for USB serial mode; on Arch: `sudo pacman -S python-pyserial`)
 - `arecord` and `aplay` (optional, for recording test audio and hearing replies locally on Linux)
 - For ESP32: `arduino-cli` (or Arduino IDE) with the `esp32:esp32` core and libraries:
   - `Adafruit GFX Library`
@@ -73,30 +75,51 @@ This server acts as a middleware between clients (an ESP32, a laptop simulator, 
    ```
 
 ### RUNNING ON ESP32
-1. Edit `firmware/secrets.h` (gitignored) with your 2.4 GHz Wi-Fi and server local LAN IP:
+
+DeskAI supports two transport modes controlled by `#define USE_USB_TRANSPORT` in `firmware/usb_transport.h`. The Go server requires **no changes** between modes.
+
+#### Option A: USB Serial Mode (Recommended on isolated networks / hotspots)
+Skips Wi-Fi completely and bridges `/dev/ttyUSB0` directly to `127.0.0.1:8000` with CRC-16 error checking.
+
+1. Confirm `#define USE_USB_TRANSPORT 1` in `firmware/usb_transport.h`.
+2. Compile and flash:
+   ```bash
+   arduino-cli compile -u -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 firmware
+   ```
+3. With `go run .` running in Terminal 1, start the USB bridge in Terminal 2:
+   ```bash
+   python3 usb_bridge.py
+   ```
+   *(Optional flags: `--port /dev/ttyUSB0`, `--baud 921600`, `--server 127.0.0.1:8000`, `--tts-pace-ms 12`. If a USB-UART chip/cable drops frames at `921600`, lower `USB_BRIDGE_BAUD` in `firmware/usb_transport.h` to `576000` and pass `--baud 576000`.)*
+4. Wait for the startup chirp, then talk to it.
+
+#### Option B: Wi-Fi / UDP Mode
+1. Set `#define USE_USB_TRANSPORT 0` in `firmware/usb_transport.h`.
+2. Edit `firmware/secrets.h` (gitignored) with your 2.4 GHz Wi-Fi and server local LAN IP:
    ```cpp
    #pragma once
    #define WIFI_SSID "your-2.4ghz-wifi"
    #define WIFI_PASS "your-wifi-password"
    #define SERVER_IP "your-laptop/server-lan-ip"
    ```
-2. Make sure your firewall allows UDP port `8000` (e.g. on Arch with `nftables`: `sudo nft insert rule inet filter input udp dport 8000 accept`).
-3. Compile and flash:
+3. Make sure your firewall allows UDP port `8000` (e.g. on Arch with `nftables`: `sudo nft insert rule inet filter input udp dport 8000 accept`) and that your router/hotspot does not enforce client-to-client isolation.
+4. Compile and flash:
    ```bash
-   arduino-cli compile --fqbn esp32:esp32:esp32 firmware && arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 firmware
+   arduino-cli compile -u -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 firmware
    ```
-4. Wait for the startup chirp, then talk to it.
+5. Wait for the startup chirp, then talk to it.
 
 ---
 
 # HOW IT WORKS
 
 ```text
-Client (ESP32) -> UDP (1033B) -> Go sync.Pool + VAD -> STT -> Gemini -> TTS / ffmpeg -> UDP (Status + Audio)
+Wi-Fi Mode: ESP32 -> UDP (1033B) -------------------> Go sync.Pool + VAD -> STT -> Gemini -> TTS / ffmpeg -> UDP
+USB Mode:   ESP32 -> UART (921600 + CRC16) -> usb_bridge.py -> UDP (127.0.0.1:8000) -> Go Server -> usb_bridge.py -> ESP32
 ```
 
 ### 1. Packet Format (9-Byte Header + Payload)
-Every UDP packet starts with a 9-byte little-endian header followed by up to `512` signed 16-bit PCM samples (`1024` bytes = `32 ms` of audio at `16 kHz`):
+Every packet starts with a 9-byte little-endian header followed by up to `512` signed 16-bit PCM samples (`1024` bytes = `32 ms` of audio at `16 kHz`):
 
 | Bytes | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
@@ -116,6 +139,17 @@ Every UDP packet starts with a 9-byte little-endian header followed by up to `51
 
 Total max packet size is `1033` bytes, staying well below the standard `1472`-byte IPv4 UDP payload limit to avoid Wi-Fi packet fragmentation. The struct uses `__attribute__((packed))` and `static_assert` to prevent compiler padding.
 
+#### USB Serial Framing (`USE_USB_TRANSPORT 1`)
+When running over UART0 (`921600` baud, 8N1), each binary packet is wrapped to preserve framing and reject corrupted bytes cleanly instead of playing byte-shifted PCM static:
+
+```text
+[0xA5 0x5A (2B Sync)] + [PacketHeader + Payload (9..1033B)] + [CRC-16/CCITT-FALSE (2B LE)]
+```
+
+- Uses a `32 KB` RX ring buffer and `8 KB` TX buffer on the ESP32 with a FreeRTOS TX mutex across tasks.
+- `usb_bridge.py` strips framing, verifies CRC-16, tracks sequence gaps/CRC errors, paces downlink TTS bursts (`--tts-pace-ms 12`) to avoid UART overruns, and forwards raw datagrams to `127.0.0.1:8000`.
+- All `Serial.print*` debug logs are compiled out in USB mode so ASCII text never collides with binary audio frames.
+
 ### 2. Server Design
 - **Buffer reuse (`sync.Pool`):** Packets are read into reused `1500`-byte buffers. `DecodePacket` slices the audio payload in place without allocating new memory per frame.
 - **VAD Pre-roll:** Audio volume is tracked via RMS. While idle, the server retains a rolling 4-packet history (~128 ms) so the opening syllable of a sentence isn't clipped when speech crosses the threshold.
@@ -123,13 +157,14 @@ Total max packet size is `1033` bytes, staying well below the standard `1472`-by
 - **Push-to-Talk / Hardware Interrupt:** If the client sends `MsgTypeStop` (via the BOOT button), active music or speech is terminated immediately on the server, and the mic is opened for voice commands without waiting for silence timeouts.
 
 ### 3. ESP32 Firmware Design
-- **Dual-core FreeRTOS split:** Core 0 handles Wi-Fi, UDP networking (`MicTask`, `NetRxTask`), and OLED rendering (`OledTask`). Core 1 is dedicated to I2S playback (`AmpTask`) to keep speaker output jitter-free.
+- **Dual-core FreeRTOS split:** Core 0 handles transport I/O (`MicTask`, `NetRxTask`) and OLED rendering (`OledTask`). Core 1 is dedicated to I2S playback (`AmpTask`) to keep speaker output jitter-free.
+- **Switchable Transport Layer:** Compile-time toggle (`USE_USB_TRANSPORT`) switches cleanly between Wi-Fi/lwIP UDP sockets and framed UART0 serial without touching the audio or UI tasks.
 - **Dynamic Sample Rate Switching:** Supports run-time I2S clock reconfiguration via `setAmpSampleRate()`.
 - **Jitter Buffer & Sequence Gating:** Packets enter a `32 KB` FreeRTOS ring buffer. `NetRxTask` validates packet sequence numbers, dropping stale or out-of-order packets.
 - **Echo Suppression:** `MicTask` mutes recording while audio is actively playing through the speaker, plus a cooldown period.
 - **Hardware Push-to-Talk:** Pressing the built-in `BOOT` button (GPIO 0) flushes the local ring buffer immediately and notifies the server to stop playback and open the mic.
 - **OLED UI (128x64 SSD1306):**
-  - Top HUD with live Wi-Fi signal strength bars and telemetry tags (`[SYS//OK]`, `[REC//AUD]`, etc.).
+  - Top HUD with live signal/link bars and telemetry tags (`[SYS//OK]`, `[REC//AUD]`, etc.).
   - Sharp 28x20 square-style eyes with 2px corner radius.
   - 9-cardinal direction idle glancing with +8px outer-eye stretch (curiosity scaling).
   - Procedural spectrum visualizer during listening, gyro telemetry during thinking, and text captions while speaking.
@@ -154,9 +189,11 @@ Total max packet size is `1033` bytes, staying well below the standard `1472`-by
 deskai/
 ├── .gitignore
 ├── README.md
+├── usb_bridge.py             # CRC-16 framed USB-serial <-> localhost UDP bridge
 ├── firmware/
-│   ├── firmware.ino          # ESP32 FreeRTOS audio + UDP + procedural OLED firmware
+│   ├── firmware.ino          # ESP32 FreeRTOS audio + transport + procedural OLED firmware
 │   ├── protocol.h            # Packed C structs matching Go wire format
+│   ├── usb_transport.h       # Compile-time USB serial transport (921600 baud + CRC-16)
 │   └── secrets.h             # Local Wi-Fi & server IP (gitignored)
 └── server/
     ├── .env.example

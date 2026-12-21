@@ -10,6 +10,7 @@
 #include <math.h>
 #include "protocol.h"
 #include "secrets.h"
+#include "usb_transport.h"
 
 // =========================================================
 // SLEEK INTERFACE + SHARP ROBOEYES TUNING
@@ -27,7 +28,7 @@ static const uint32_t BLINK_MIN_MS      = 2600;  // Blink interval min
 static const uint32_t BLINK_MAX_MS      = 4800;  // Blink interval max
 static const uint32_t SLEEP_AFTER_MS    = 45000; // Screen dimming after 45s idle
 static const uint32_t CAPTION_MS        = 1300;  // Caption speed
-static const float    PLAYBACK_GAIN     = 1.0f; // Volume
+static const float    PLAYBACK_GAIN     = 1.0f;  // Volume
 // =========================================================
 
 static const uint16_t SERVER_PORT           = 8000;
@@ -156,7 +157,9 @@ bool initAmpI2S() {
 
 bool setAmpSampleRate(uint32_t newRate) {
     if (newRate == 0 || newRate == currentAmpRate) return true;
+#if !USE_USB_TRANSPORT
     Serial.printf("[I2S] Switching Amp Clock: %u Hz -> %u Hz\n", currentAmpRate, newRate);
+#endif
 
     i2s_channel_disable(tx_handle);
     i2s_std_clk_config_t clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(newRate);
@@ -194,6 +197,9 @@ void playReadyChirp() {
 }
 
 bool initUDPSocket() {
+#if USE_USB_TRANSPORT
+    return true;
+#else
     if (udpSock >= 0) {
         close(udpSock);
         udpSock = -1;
@@ -217,6 +223,7 @@ bool initUDPSocket() {
     serverAddr.sin_port   = htons(SERVER_PORT);
     inet_pton(AF_INET, SERVER_IP, &serverAddr.sin_addr);
     return true;
+#endif
 }
 
 void micTask(void *param) {
@@ -253,10 +260,14 @@ void micTask(void *param) {
         txPkt.header.length = MIC_SAMPLES * sizeof(int16_t);
         txPkt.header.type   = MSG_TYPE_MIC;
 
+#if USE_USB_TRANSPORT
+        usbSendPacket(&txPkt, sizeof(AudioPacket));
+#else
         if (udpSock >= 0) {
             sendto(udpSock, &txPkt, sizeof(AudioPacket), 0,
                    (struct sockaddr *)&serverAddr, sizeof(serverAddr));
         }
+#endif
     }
 }
 
@@ -265,12 +276,15 @@ void netRxTask(void *param) {
     uint32_t expectedSeq = 0;
 
     while (true) {
+#if USE_USB_TRANSPORT
+        int n = usbRecvPacket(&rxPkt, sizeof(rxPkt));
+#else
         if (udpSock < 0) {
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
-
         int n = recvfrom(udpSock, &rxPkt, sizeof(rxPkt), 0, NULL, NULL);
+#endif
         if (n < (int)sizeof(PacketHeader)) continue;
         if (rxPkt.header.magic != PROTOCOL_MAGIC) continue;
         if (rxPkt.header.length == 0 || rxPkt.header.length > 1024) continue;
@@ -392,7 +406,12 @@ void drawTopHUD(uint8_t state) {
     display.drawFastHLine(121, 62, 6, SSD1306_WHITE);
     display.drawFastVLine(126, 57, 6, SSD1306_WHITE);
 
-    // 2. Network Indicator (Wi-Fi Signal Bars)
+    // 2. Network Indicator (Full Bars in USB mode, RSSI Bars in Wi-Fi mode)
+#if USE_USB_TRANSPORT
+    for (int b = 0; b < 4; b++) {
+        display.drawFastVLine(10 + b * 2, 7 - b, b + 1, SSD1306_WHITE);
+    }
+#else
     if (WiFi.status() == WL_CONNECTED) {
         int rssi = WiFi.RSSI();
         int bars = (rssi > -65) ? 4 : (rssi > -75) ? 3 : (rssi > -85) ? 2 : 1;
@@ -406,6 +425,7 @@ void drawTopHUD(uint8_t state) {
         display.drawLine(10, 3, 16, 7, SSD1306_WHITE);
         display.drawLine(10, 7, 16, 3, SSD1306_WHITE);
     }
+#endif
 
     // 3. Top Status Telemetry Tag
     display.setTextSize(1);
@@ -718,7 +738,7 @@ void oledTask(void *param) {
                 display.drawFastVLine(64 + i * 4, 58 - barH / 2, barH, SSD1306_WHITE);
                 display.drawFastVLine(64 - i * 4, 58 - barH / 2, barH, SSD1306_WHITE);
             }
-        } 
+        }
         else if (state == STATE_THINKING) {
             float angle = now * 0.007f;
             int rx = 64 + (int)(cosf(angle) * 7.0f);
@@ -730,7 +750,7 @@ void oledTask(void *param) {
             display.setTextSize(1);
             display.setCursor(85, 53);
             display.printf("0x%02X", hx);
-        } 
+        }
         else if (state == STATE_SPEAKING && totalLines > 0) {
             display.drawFastHLine(14, 48, 100, SSD1306_WHITE);
             int lineIdx = ((now - speakStartMs) / CAPTION_MS) % totalLines;
@@ -745,7 +765,9 @@ void oledTask(void *param) {
 static bool isPushToTalking = false;
 
 void triggerPushToTalkStart() {
+#if !USE_USB_TRANSPORT
     Serial.println("[PTT] Button PRESSED -> Listening...");
+#endif
 
     size_t itemSize = 0;
     void *item = NULL;
@@ -754,59 +776,76 @@ void triggerPushToTalkStart() {
     }
     flushSilence();
     isSpeaking = false;
-    lastSpeakEndMs = 0; 
+    lastSpeakEndMs = 0;
 
     portENTER_CRITICAL(&uiMux);
     uiState = STATE_LISTENING;
     pendingIdle = false;
     portEXIT_CRITICAL(&uiMux);
 
+    PacketHeader stopHdr;
+    stopHdr.seq    = 0;
+    stopHdr.magic  = PROTOCOL_MAGIC;
+    stopHdr.length = 0;
+    stopHdr.type   = MSG_TYPE_STOP;
 
+#if USE_USB_TRANSPORT
+    usbSendPacket(&stopHdr, sizeof(PacketHeader));
+#else
     if (udpSock >= 0) {
-        PacketHeader stopHdr;
-        stopHdr.seq    = 0;
-        stopHdr.magic  = PROTOCOL_MAGIC;
-        stopHdr.length = 0;
-        stopHdr.type   = MSG_TYPE_STOP;
         sendto(udpSock, &stopHdr, sizeof(PacketHeader), 0,
                (struct sockaddr *)&serverAddr, sizeof(serverAddr));
     }
+#endif
     isPushToTalking = true;
 }
 
 void triggerPushToTalkEnd() {
     if (!isPushToTalking) return;
+#if !USE_USB_TRANSPORT
     Serial.println("[PTT] Button RELEASED -> Processing utterance...");
+#endif
     isPushToTalking = false;
-
 
     portENTER_CRITICAL(&uiMux);
     uiState = STATE_THINKING;
     portEXIT_CRITICAL(&uiMux);
+
+    PacketHeader stopHdr;
+    stopHdr.seq    = 0;
+    stopHdr.magic  = PROTOCOL_MAGIC;
+    stopHdr.length = 0;
+    stopHdr.type   = MSG_TYPE_STOP;
+
+#if USE_USB_TRANSPORT
+    usbSendPacket(&stopHdr, sizeof(PacketHeader));
+#else
     if (udpSock >= 0) {
-        PacketHeader stopHdr;
-        stopHdr.seq    = 0;
-        stopHdr.magic  = PROTOCOL_MAGIC;
-        stopHdr.length = 0;
-        stopHdr.type   = MSG_TYPE_STOP;
         sendto(udpSock, &stopHdr, sizeof(PacketHeader), 0,
                (struct sockaddr *)&serverAddr, sizeof(serverAddr));
     }
+#endif
 }
 
-
 void setup() {
+#if USE_USB_TRANSPORT
+    usbTransportInit();
+#else
     Serial.begin(115200);
+#endif
     delay(500);
     randomSeed(esp_random());
+#if !USE_USB_TRANSPORT
     Serial.printf("\n=== DeskAI Unified Engine (Heap: %lu B) ===\n", (unsigned long)ESP.getFreeHeap());
-
+#endif
 
     pinMode(BOOT_BTN, INPUT_PULLUP);
 
     Wire.begin(OLED_SDA, OLED_SCL);
     if (!display.begin(SSD1306_SWITCHCAPVCC, I2C_ADDRESS)) {
+#if !USE_USB_TRANSPORT
         Serial.println("SSD1306 allocation failed!");
+#endif
         while (true) delay(1000);
     }
     Wire.setClock(400000);
@@ -815,15 +854,22 @@ void setup() {
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
     display.setCursor(14, 28);
+#if USE_USB_TRANSPORT
+    display.print("[SYS] Booting USB...");
+#else
     display.print("[SYS] Booting Net...");
+#endif
     display.display();
 
     audioRingBuf = xRingbufferCreate(RINGBUF_BYTES, RINGBUF_TYPE_BYTEBUF);
     if (!audioRingBuf || !initMicI2S() || !initAmpI2S()) {
+#if !USE_USB_TRANSPORT
         Serial.println("ERROR: RingBuf or I2S init failed!");
+#endif
         while (true) delay(1000);
     }
 
+#if !USE_USB_TRANSPORT
     WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
         Serial.println("[WiFi] Lost connection! Auto-reconnecting...");
         WiFi.reconnect();
@@ -834,18 +880,16 @@ void setup() {
     WiFi.setSleep(false);
     WiFi.setAutoReconnect(true);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
-
     Serial.printf("Connecting to Wi-Fi: %s", WIFI_SSID);
     while (WiFi.status() != WL_CONNECTED) {
         delay(300);
         Serial.print(".");
     }
     Serial.printf("\nConnected! ESP32 IP: %s\n", WiFi.localIP().toString().c_str());
-
     if (!initUDPSocket()) {
         Serial.println("ERROR: UDP socket init failed!");
-        while (true) delay(1000);
     }
+#endif
 
     xTaskCreatePinnedToCore(micTask,   "MicTask",   4096, NULL, 2, NULL, 0);
     xTaskCreatePinnedToCore(netRxTask, "NetRxTask", 4096, NULL, 3, NULL, 0);
