@@ -7,7 +7,7 @@
 #include "protocol.h"
 
 // Set to 0 to go back to Wi-Fi / UDP without deleting code.
-#define USE_USB_TRANSPORT 1
+#define USE_USB_TRANSPORT 0
 
 // If CRC errors persist at 921600 on your CP2102/cable, try 576000 (matches --baud 576000).
 #define USB_BRIDGE_BAUD   921600
@@ -129,7 +129,7 @@ static inline int usbRecvPacket(void* outBuf, size_t maxLen, uint32_t timeoutMs 
                         memcpy(&hdr, out, sizeof(hdr));
                         if (hdr.magic != USB_PROTO_MAGIC ||
                             hdr.length > USB_MAX_PAYLOAD ||
-                            hdr.type < 1 || hdr.type > 5 ||
+                            hdr.type < 1 || hdr.type > 6 ||
                             (sizeof(PacketHeader) + hdr.length) > maxLen) {
                             state = (b == USB_SYNC_0) ? WAIT_5A : WAIT_A5;
                         } else if (hdr.length == 0) {

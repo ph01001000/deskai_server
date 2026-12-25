@@ -13,10 +13,13 @@ const MsgTypeTTS = 2
 const MsgTypeStop = 3
 const MsgTypeStatus = 4
 const MsgTypeAudioConfig = 5
+const MsgTypeVolume = 6
+
 const StateListening = 0
 const StateThinking = 1
 const StateSpeaking = 2
 const StateIdle = 3
+const StateMusic = 4
 
 const MoodNormal = 0
 const MoodAnnoyed = 1
@@ -27,6 +30,7 @@ const MoodSad = 5
 const MoodCool = 6
 const MoodMusic = 7
 const MoodCommand = 8
+const MoodVolume = 9
 
 type PacketHeader struct {
 	Seq     uint32

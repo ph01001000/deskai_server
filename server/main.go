@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -35,7 +34,7 @@ func aiWorker(aiBusy *atomic.Bool, conn *net.UDPConn, pipeline *ai.Pipeline, utt
 	for job := range utterances {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		sendStatus(conn, job.addr, protocol.StateThinking, protocol.MoodNormal, "")
-		mood, track, reply, synth, err := pipeline.ProcessUtterance(ctx, job.pcm)
+		res, err := pipeline.ProcessUtterance(ctx, job.pcm)
 		cancel()
 
 		if err != nil {
@@ -44,32 +43,28 @@ func aiWorker(aiBusy *atomic.Bool, conn *net.UDPConn, pipeline *ai.Pipeline, utt
 			aiBusy.Store(false)
 			continue
 		}
-		if len(reply) > 0 && len(synth) > 0 {
-			err := os.WriteFile("/tmp/reply.wav", audio.WrapWAV(synth), 0644)
-			if err != nil {
+
+		if res.NewVolume != nil {
+			sendVolume(conn, job.addr, uint8(*res.NewVolume))
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		if len(res.Reply) > 0 && len(res.Audio) > 0 {
+			if err := os.WriteFile("/tmp/reply.wav", audio.WrapWAV(res.Audio), 0644); err != nil {
 				log.Print(err)
 			}
-			sendStatus(conn, job.addr, protocol.StateSpeaking, mood, reply)
-			sendTTS(conn, job.addr, synth)
+			sendStatus(conn, job.addr, protocol.StateSpeaking, res.Mood, res.Reply)
+			sendTTS(conn, job.addr, res.Audio)
 			time.Sleep(800 * time.Millisecond)
 		}
 
-		if mood == protocol.MoodCommand {
-			executeSystemCommand(track)
-		}
-		if mood == protocol.MoodMusic {
-			musicFile := filepath.Join("music", track)
-			if track == "" {
-				musicFile = "music/Metallica/01. Enter Sandman.flac"
-			}
+		if res.MusicTrack != "" {
 			select {
 			case <-stopChan:
 			default:
 			}
 
 			musicCtx, cancelMusic := context.WithCancel(context.Background())
-			defer cancelMusic()
-
 			go func() {
 				select {
 				case <-stopChan:
@@ -77,13 +72,13 @@ func aiWorker(aiBusy *atomic.Bool, conn *net.UDPConn, pipeline *ai.Pipeline, utt
 					cancelMusic()
 					aiBusy.Store(false)
 				case <-musicCtx.Done():
-
 				}
 			}()
 
-			if err := streamMusic(musicCtx, conn, job.addr, musicFile); err != nil {
+			if err := streamMusic(musicCtx, conn, job.addr, res.MusicTrack); err != nil {
 				log.Printf("Music streaming ended: %v\n", err)
 			}
+			cancelMusic()
 			time.Sleep(300 * time.Millisecond)
 		}
 
@@ -144,17 +139,30 @@ func sendAudioConfig(conn *net.UDPConn, addr *net.UDPAddr, sampleRate uint32) {
 	conn.WriteToUDP(pktBuf[:n], addr)
 }
 
-func streamMusic(ctx context.Context, conn *net.UDPConn, addr *net.UDPAddr, filePath string) error {
+func sendVolume(conn *net.UDPConn, addr *net.UDPAddr, vol uint8) {
+	payload := []byte{vol}
+	pktBuf := make([]byte, protocol.HeaderSize+len(payload))
+	n, err := protocol.EncodePacket(pktBuf, protocol.PacketHeader{Seq: 0, Msgtype: protocol.MsgTypeVolume}, payload)
+	if err != nil {
+		return
+	}
+	conn.WriteToUDP(pktBuf[:n], addr)
+}
 
+func streamMusic(ctx context.Context, conn *net.UDPConn, addr *net.UDPAddr, filePath string) error {
 	sendAudioConfig(conn, addr, 24000)
 	time.Sleep(10 * time.Millisecond)
 
-	sendStatus(conn, addr, protocol.StateSpeaking, protocol.MoodCool, "♪ Playing Music ♪")
+	title := ai.FormatTrackTitle(filePath)
+	sendStatus(conn, addr, protocol.StateMusic, protocol.MoodCool, title)
 
 	pktBuf := make([]byte, protocol.HeaderSize+protocol.MaxSamples*2)
 	var seq uint32 = 1
 
 	return ai.StreamMP3(ctx, filePath, func(chunk []byte) error {
+		if seq == 20 {
+			sendStatus(conn, addr, protocol.StateMusic, protocol.MoodCool, title)
+		}
 		n, err := protocol.EncodePacket(pktBuf, protocol.PacketHeader{Seq: seq, Msgtype: protocol.MsgTypeTTS}, chunk)
 		if err != nil {
 			return err
@@ -309,7 +317,7 @@ func main() {
 			if len(preRoll) > maxPreRoll {
 				preRoll = preRoll[len(preRoll)-maxPreRoll:]
 			}
-			if rms > 1500 { // Change this value according to your room average rms peak, check first by testing mic.
+			if rms > 2000 { // Change this value according to your room average rms peak, check first by testing mic.
 				if !recording {
 					speechBuf = append(speechBuf, preRoll...)
 					preRoll = preRoll[:0]

@@ -26,9 +26,13 @@ static const int      LOOK_RANGE_Y      = 6;     // Wide cardinal glance Y
 static const int      CURIOSITY_GROWTH  = 8;     // Outer eye stretches +8px on side looks!
 static const uint32_t BLINK_MIN_MS      = 2600;  // Blink interval min
 static const uint32_t BLINK_MAX_MS      = 4800;  // Blink interval max
-static const uint32_t SLEEP_AFTER_MS    = 45000; // Screen dimming after 45s idle
+static const uint32_t SLEEP_AFTER_MS    = 10000; // Screen dimming after 45s idle
 static const uint32_t CAPTION_MS        = 1300;  // Caption speed
-static const float    PLAYBACK_GAIN     = 1.0f;  // Volume
+// Sleep style: true = black screen, false = cozy closed sleeping eyes
+static const bool     SLEEP_BLACK_SCREEN = false;
+static volatile uint8_t  volumePercent = 80;    // Startup volume % (0..100)
+static volatile float    playbackGain  = 0.64f;
+static volatile uint32_t volPopupUntil = 0;
 // =========================================================
 
 static const uint16_t SERVER_PORT           = 8000;
@@ -39,11 +43,13 @@ static const uint8_t  MSG_TYPE_TTS          = 2;
 static const uint8_t  MSG_TYPE_STOP         = 3;
 static const uint8_t  MSG_TYPE_STATUS       = 4;
 static const uint8_t  MSG_TYPE_AUDIO_CONFIG = 5;
+static const uint8_t  MSG_TYPE_VOLUME       = 6;
 
 static const uint8_t  STATE_LISTENING  = 0;
 static const uint8_t  STATE_THINKING   = 1;
 static const uint8_t  STATE_SPEAKING   = 2;
 static const uint8_t  STATE_IDLE       = 3;
+static const uint8_t  STATE_MUSIC      = 4;
 
 static const uint8_t  MOOD_NORMAL      = 0;
 static const uint8_t  MOOD_ANNOYED     = 1;
@@ -155,6 +161,17 @@ bool initAmpI2S() {
     return i2s_channel_enable(tx_handle) == ESP_OK;
 }
 
+void setVolumePercent(uint8_t pct) {
+    if (pct > 100) pct = 100;
+    volumePercent = pct;
+    float norm = (float)pct / 100.0f;
+    playbackGain = norm * norm;
+    volPopupUntil = millis() + 2000;
+#if !USE_USB_TRANSPORT
+    Serial.printf("[Audio] Volume set to %u%% (gain=%.2f)\n", pct, playbackGain);
+#endif
+}
+
 bool setAmpSampleRate(uint32_t newRate) {
     if (newRate == 0 || newRate == currentAmpRate) return true;
 #if !USE_USB_TRANSPORT
@@ -264,9 +281,13 @@ void micTask(void *param) {
         usbSendPacket(&txPkt, sizeof(AudioPacket));
 #else
         if (udpSock >= 0) {
-            sendto(udpSock, &txPkt, sizeof(AudioPacket), 0,
-                   (struct sockaddr *)&serverAddr, sizeof(serverAddr));
-        }
+    int sent = sendto(udpSock, &txPkt, sizeof(AudioPacket), 0,
+        (struct sockaddr *)&serverAddr, sizeof(serverAddr));
+    if (seq % 31 == 0) {
+        Serial.printf("[UDP] TX seq=%lu sent=%d errno=%d\n",
+        (unsigned long)seq, sent, (sent < 0) ? errno : 0);
+    }
+}
 #endif
     }
 }
@@ -290,6 +311,11 @@ void netRxTask(void *param) {
         if (rxPkt.header.length == 0 || rxPkt.header.length > 1024) continue;
         if (n < (int)(sizeof(PacketHeader) + rxPkt.header.length)) continue;
 
+        if (rxPkt.header.type == MSG_TYPE_VOLUME && rxPkt.header.length >= 1) {
+            uint8_t newVol = ((const uint8_t *)rxPkt.samples)[0];
+            setVolumePercent(newVol);
+            continue;
+        }
         if (rxPkt.header.type == MSG_TYPE_AUDIO_CONFIG && rxPkt.header.length >= 4) {
             uint32_t newRate = *(uint32_t *)rxPkt.samples;
             setAmpSampleRate(newRate);
@@ -319,7 +345,7 @@ void netRxTask(void *param) {
                 uiState = newState;
                 if (newState != STATE_IDLE) uiMood = newMood;
                 pendingIdle = false;
-                if (newState == STATE_SPEAKING && textLen > 0) {
+                if ((newState == STATE_SPEAKING || newState == STATE_MUSIC) && textLen > 0) {
                     memcpy(uiText, raw + 2, textLen);
                     uiText[textLen] = '\0';
                     uiTextChanged = true;
@@ -365,7 +391,7 @@ void ampTask(void *param) {
             size_t samples = itemSize / sizeof(int16_t);
             const int16_t *src = (const int16_t *)item;
             for (size_t i = 0; i < samples; i++) {
-                int16_t s = (int16_t)((float)src[i] * PLAYBACK_GAIN);
+                int16_t s = (int16_t)((float)src[i] * playbackGain);
                 stereoOut[i * 2]     = s;
                 stereoOut[i * 2 + 1] = s;
             }
@@ -436,12 +462,21 @@ void drawTopHUD(uint8_t state) {
         case STATE_LISTENING: display.print("[REC//AUD]"); break;
         case STATE_THINKING:  display.print("[PROC//AI]"); break;
         case STATE_SPEAKING:  display.print("[OUT//VOX]"); break;
+        case STATE_MUSIC:     display.print("[PLAY//MUS]"); break;
         default:              display.print("[SYS//OK] "); break;
     }
 
-    // Micro grid divider dots on top right
-    for (int x = 96; x < 118; x += 4) {
-        display.drawPixel(x, 4, SSD1306_WHITE);
+
+    if (state == STATE_MUSIC) {
+        uint32_t t = millis();
+        for (int i = 0; i < 5; i++) {
+            int h = 2 + (int)((sinf(t * 0.015f + i * 1.4f) + 1.0f) * 2.5f);
+            display.fillRect(98 + i * 4, 8 - h, 2, h, SSD1306_WHITE);
+        }
+    } else {
+        for (int x = 96; x < 118; x += 4) {
+            display.drawPixel(x, 4, SSD1306_WHITE);
+        }
     }
 }
 
@@ -523,6 +558,7 @@ int singleLineCaption(const char *txt, int targetLine, int yPos, bool draw) {
 }
 
 void oledTask(void *param) {
+
     const float baseH = (float)BASE_EYE_H;
     RoboEyeRig cur = {0, 0, baseH, baseH, 0, 0, 0, 0};
     RoboEyeRig tgt = {0, 0, baseH, baseH, 0, 0, 0, 0};
@@ -569,16 +605,23 @@ void oledTask(void *param) {
         else smoothMic = smoothMic * 0.85f + targetMic * 0.15f;
 
         if (state != STATE_IDLE) lastInteraction = now;
+        if (micLevel > 25) {
+            lastInteraction = now; // Wake up immediately when you speak!
+        }
+
         if (prevState == STATE_SPEAKING && state == STATE_IDLE && holdMood != MOOD_NORMAL) {
             moodHoldUntil = now + 2200;
         }
         prevState = state;
 
         bool isSleeping = (state == STATE_IDLE && (now - lastInteraction > SLEEP_AFTER_MS));
-        if (isSleeping && !isDimmed) {
-            display.dim(true);
-            isDimmed = true;
-        } else if (!isSleeping && isDimmed) {
+        if (isSleeping && SLEEP_BLACK_SCREEN) {
+            display.clearDisplay();
+            display.display();
+            vTaskDelay(pdMS_TO_TICKS(33));
+            continue;
+        }
+        if (isDimmed) {
             display.dim(false);
             isDimmed = false;
         }
@@ -591,10 +634,9 @@ void oledTask(void *param) {
 
         int shakeX  = 0;
         int bounceY = 0;
-        uint8_t activeMood = (state == STATE_SPEAKING)
-                                 ? mood
-                                 : ((now < moodHoldUntil) ? holdMood : MOOD_NORMAL);
+        uint8_t activeMood = (state == STATE_SPEAKING) ? mood : ((now < moodHoldUntil) ? holdMood : MOOD_NORMAL);
 
+        // --- 1. UPDATE EYE TARGETS ---
         if (state == STATE_LISTENING) {
             tgt.gazeX    = 0.0f;
             tgt.gazeY    = -1.0f;
@@ -605,15 +647,25 @@ void oledTask(void *param) {
             tgt.tiltTop = 0; tgt.botCurve = 0;
 
         } else if (state == STATE_THINKING) {
-            // Curious upward glance (looking NE)
             tgt.gazeX    = (float)LOOK_RANGE_X * 0.8f;
             tgt.gazeY    = -(float)LOOK_RANGE_Y * 0.9f;
             tgt.hL       = baseH * 0.80f;
-            tgt.hR       = baseH + (float)CURIOSITY_GROWTH; // Curiosity stretch!
+            tgt.hR       = baseH + (float)CURIOSITY_GROWTH;
             tgt.topL     = baseH * 0.20f;
             tgt.topR     = 0;
             tgt.tiltTop  = 0;
             tgt.botCurve = 0;
+
+        } else if (state == STATE_MUSIC) {
+            tgt.gazeX    = sinf(now * 0.002f) * 4.0f;
+            tgt.gazeY    = -1.0f;
+            tgt.hL       = baseH * 0.85f;
+            tgt.hR       = baseH * 0.85f;
+            tgt.topL     = baseH * 0.25f;
+            tgt.topR     = baseH * 0.25f;
+            tgt.tiltTop  = 0;
+            tgt.botCurve = 0;
+            bounceY      = (int)(sinf(now * 0.012f) * 2.5f);
 
         } else if (state == STATE_SPEAKING || now < moodHoldUntil) {
             float talkPulse = (state == STATE_SPEAKING) ? (sinf(now * 0.025f) * 2.2f) : 0.0f;
@@ -641,69 +693,36 @@ void oledTask(void *param) {
                     tgt = {0.0f, 4.0f, baseH * 0.90f, baseH * 0.90f, 1.0f, 1.0f, -baseH * 0.45f, 0.0f};
                     break;
                 default:
-                    // Normal vocal resonance
                     tgt = {0.0f, -1.0f, baseH + talkPulse, baseH + talkPulse, 0.0f, 0.0f, 0.0f, 0.0f};
                     break;
             }
 
         } else {
-            // IDLE: Always keep expressions NORMAL, active cardinal glances + curiosity!
+            // IDLE
             tgt.topL = 0; tgt.topR = 0;
             tgt.tiltTop = 0; tgt.botCurve = 0;
 
-            uint32_t idleTime = now - lastInteraction;
-            if (idleTime > SLEEP_AFTER_MS) {
+            if (isSleeping) {
                 tgt.gazeX = 0; tgt.gazeY = 3.0f;
                 tgt.hL = 3.0f; tgt.hR = 3.0f;
-            } else {
-                if (now > nextIdleLookMs) {
-                    // Pick one of the 9 FluxGarage cardinal positions
-                    int pos = random(0, 9);
-                    switch (pos) {
-                        case 0: // Center
-                            tgt.gazeX = 0; tgt.gazeY = 0;
-                            tgt.hL = baseH; tgt.hR = baseH;
-                            break;
-                        case 1: // West (Look Left) -> Left eye grows +8px!
-                            tgt.gazeX = -LOOK_RANGE_X; tgt.gazeY = 0;
-                            tgt.hL = baseH + CURIOSITY_GROWTH; tgt.hR = baseH;
-                            break;
-                        case 2: // East (Look Right) -> Right eye grows +8px!
-                            tgt.gazeX = LOOK_RANGE_X; tgt.gazeY = 0;
-                            tgt.hL = baseH; tgt.hR = baseH + CURIOSITY_GROWTH;
-                            break;
-                        case 3: // North (Look Up)
-                            tgt.gazeX = 0; tgt.gazeY = -LOOK_RANGE_Y;
-                            tgt.hL = baseH; tgt.hR = baseH;
-                            break;
-                        case 4: // South (Look Down)
-                            tgt.gazeX = 0; tgt.gazeY = LOOK_RANGE_Y;
-                            tgt.hL = baseH; tgt.hR = baseH;
-                            break;
-                        case 5: // North-West (Up-Left) -> Left eye grows!
-                            tgt.gazeX = -LOOK_RANGE_X; tgt.gazeY = -LOOK_RANGE_Y;
-                            tgt.hL = baseH + CURIOSITY_GROWTH; tgt.hR = baseH;
-                            break;
-                        case 6: // North-East (Up-Right) -> Right eye grows!
-                            tgt.gazeX = LOOK_RANGE_X; tgt.gazeY = -LOOK_RANGE_Y;
-                            tgt.hL = baseH; tgt.hR = baseH + CURIOSITY_GROWTH;
-                            break;
-                        case 7: // South-West (Down-Left) -> Left eye grows!
-                            tgt.gazeX = -LOOK_RANGE_X; tgt.gazeY = LOOK_RANGE_Y;
-                            tgt.hL = baseH + CURIOSITY_GROWTH; tgt.hR = baseH;
-                            break;
-                        case 8: // South-East (Down-Right) -> Right eye grows!
-                            tgt.gazeX = LOOK_RANGE_X; tgt.gazeY = LOOK_RANGE_Y;
-                            tgt.hL = baseH; tgt.hR = baseH + CURIOSITY_GROWTH;
-                            break;
-                    }
-
-                    nextIdleLookMs = now + random(1500, 3200);
+            } else if (now > nextIdleLookMs) {
+                int pos = random(0, 9);
+                switch (pos) {
+                    case 0: tgt.gazeX = 0; tgt.gazeY = 0; tgt.hL = baseH; tgt.hR = baseH; break;
+                    case 1: tgt.gazeX = -LOOK_RANGE_X; tgt.gazeY = 0; tgt.hL = baseH + CURIOSITY_GROWTH; tgt.hR = baseH; break;
+                    case 2: tgt.gazeX = LOOK_RANGE_X; tgt.gazeY = 0; tgt.hL = baseH; tgt.hR = baseH + CURIOSITY_GROWTH; break;
+                    case 3: tgt.gazeX = 0; tgt.gazeY = -LOOK_RANGE_Y; tgt.hL = baseH; tgt.hR = baseH; break;
+                    case 4: tgt.gazeX = 0; tgt.gazeY = LOOK_RANGE_Y; tgt.hL = baseH; tgt.hR = baseH; break;
+                    case 5: tgt.gazeX = -LOOK_RANGE_X; tgt.gazeY = -LOOK_RANGE_Y; tgt.hL = baseH + CURIOSITY_GROWTH; tgt.hR = baseH; break;
+                    case 6: tgt.gazeX = LOOK_RANGE_X; tgt.gazeY = -LOOK_RANGE_Y; tgt.hL = baseH; tgt.hR = baseH + CURIOSITY_GROWTH; break;
+                    case 7: tgt.gazeX = -LOOK_RANGE_X; tgt.gazeY = LOOK_RANGE_Y; tgt.hL = baseH + CURIOSITY_GROWTH; tgt.hR = baseH; break;
+                    case 8: tgt.gazeX = LOOK_RANGE_X; tgt.gazeY = LOOK_RANGE_Y; tgt.hL = baseH; tgt.hR = baseH + CURIOSITY_GROWTH; break;
                 }
+                nextIdleLookMs = now + random(1500, 3200);
             }
         }
 
-        // Half-step kinetic interpolation
+        // --- 2. SMOOTH INTERPOLATION ---
         cur.gazeX    = lerpf(cur.gazeX,    tgt.gazeX,    EYE_SMOOTHNESS);
         cur.gazeY    = lerpf(cur.gazeY,    tgt.gazeY,    EYE_SMOOTHNESS);
         cur.hL       = lerpf(cur.hL,       tgt.hL,       EYE_SMOOTHNESS);
@@ -713,21 +732,30 @@ void oledTask(void *param) {
         cur.tiltTop  = lerpf(cur.tiltTop,  tgt.tiltTop,  EYE_SMOOTHNESS);
         cur.botCurve = lerpf(cur.botCurve, tgt.botCurve, EYE_SMOOTHNESS);
 
+        // --- 3. RENDER FRAME ---
         display.clearDisplay();
-
-        // 1. Draw Sleek Top HUD & Network Telemetry
         drawTopHUD(state);
 
-        // 2. Render Sharp Square-ish Eyes
         int halfSpan = (EYE_SPACING / 2) + (BASE_EYE_W / 2);
         int cxL = 64 - halfSpan + (int)roundf(cur.gazeX) + shakeX;
         int cxR = 64 + halfSpan + (int)roundf(cur.gazeX) + shakeX;
         int cy  = EYE_CENTER_Y + (int)roundf(cur.gazeY) + bounceY;
 
-        drawSquareEye(cxL, cy, BASE_EYE_W, (int)roundf(cur.hL), cur.topL, cur.tiltTop, cur.botCurve, true, blinking);
-        drawSquareEye(cxR, cy, BASE_EYE_W, (int)roundf(cur.hR), cur.topR, cur.tiltTop, cur.botCurve, false, blinking);
+        if (isSleeping) {
+            int breathY = (int)(sinf(now * 0.002f) * 1.0f);
+            display.fillRoundRect(cxL - BASE_EYE_W / 2, cy + 2 + breathY, BASE_EYE_W, 3, 1, SSD1306_WHITE);
+            display.fillRoundRect(cxR - BASE_EYE_W / 2, cy + 2 + breathY, BASE_EYE_W, 3, 1, SSD1306_WHITE);
 
-        // 3. State-Specific Visuals at bottom
+            int zPhase = (now / 700) % 3;
+            display.setTextSize(1);
+            display.setTextColor(SSD1306_WHITE);
+            display.setCursor(104, 22 - zPhase * 3);
+            display.print((zPhase == 2) ? "Z" : "z");
+        } else {
+            drawSquareEye(cxL, cy, BASE_EYE_W, (int)roundf(cur.hL), cur.topL, cur.tiltTop, cur.botCurve, true, blinking);
+            drawSquareEye(cxR, cy, BASE_EYE_W, (int)roundf(cur.hR), cur.topR, cur.tiltTop, cur.botCurve, false, blinking);
+        }
+
         if (state == STATE_LISTENING) {
             float amp = (smoothMic / 100.0f) * 12.0f;
             if (amp < 2.0f) amp = 2.0f;
@@ -738,8 +766,7 @@ void oledTask(void *param) {
                 display.drawFastVLine(64 + i * 4, 58 - barH / 2, barH, SSD1306_WHITE);
                 display.drawFastVLine(64 - i * 4, 58 - barH / 2, barH, SSD1306_WHITE);
             }
-        }
-        else if (state == STATE_THINKING) {
+        } else if (state == STATE_THINKING) {
             float angle = now * 0.007f;
             int rx = 64 + (int)(cosf(angle) * 7.0f);
             int ry = 56 + (int)(sinf(angle) * 3.5f);
@@ -750,11 +777,17 @@ void oledTask(void *param) {
             display.setTextSize(1);
             display.setCursor(85, 53);
             display.printf("0x%02X", hx);
-        }
-        else if (state == STATE_SPEAKING && totalLines > 0) {
+        } else if ((state == STATE_SPEAKING || state == STATE_MUSIC) && totalLines > 0) {
             display.drawFastHLine(14, 48, 100, SSD1306_WHITE);
             int lineIdx = ((now - speakStartMs) / CAPTION_MS) % totalLines;
             singleLineCaption(localText, lineIdx, 53, true);
+        }
+
+        if (now < volPopupUntil) {
+            display.fillRect(24, 51, 80, 11, SSD1306_BLACK);
+            display.drawRect(24, 51, 80, 11, SSD1306_WHITE);
+            int fillW = (76 * volumePercent) / 100;
+            display.fillRect(26, 53, fillW, 7, SSD1306_WHITE);
         }
 
         display.display();
@@ -886,6 +919,7 @@ void setup() {
         Serial.print(".");
     }
     Serial.printf("\nConnected! ESP32 IP: %s\n", WiFi.localIP().toString().c_str());
+    Serial.printf("Target Server: %s:%u | Local UDP: %u\n", SERVER_IP, SERVER_PORT, LOCAL_UDP_PORT);
     if (!initUDPSocket()) {
         Serial.println("ERROR: UDP socket init failed!");
     }

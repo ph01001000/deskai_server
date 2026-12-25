@@ -14,7 +14,7 @@ HDR_FMT = "<IHHB"
 HDR_SIZE = 9
 CRC_SIZE = 2
 MAX_PAYLOAD = 1024
-VALID_TYPES = {1, 2, 3, 4, 5}
+VALID_TYPES = {1, 2, 3, 4, 5, 6}
 
 
 def crc16(data: bytes) -> int:

@@ -84,3 +84,12 @@ func StreamMP3(ctx context.Context, filePath string, onChunk func([]byte) error)
 
 	return cmd.Wait()
 }
+
+func FormatTrackTitle(filePath string) string {
+	base := filepath.Base(filePath)
+	title := strings.TrimSuffix(base, filepath.Ext(base))
+	if title == "" {
+		return "Playing Music"
+	}
+	return title
+}

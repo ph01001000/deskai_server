@@ -3,6 +3,8 @@ server/server
 *.exe
 *.out
 
+/firmware/secrets.h
+
 .pio/
 build/
 .vscode/
