@@ -2,7 +2,7 @@
 
 ## Demo
 
-[![DeskAI Demo](https://img.youtube.com/vi/0nwwkZTu8p0/maxresdefault.jpg)](https://youtu.be/0nwwkZTu8p0)
+[![DeskAI Demo](https://img.youtube.com/vi/ghQzQYN0vA4/maxresdefault.jpg)](https://youtu.be/ghQzQYN0vA4)
 
 *Click to watch the demo on YouTube.*
 
