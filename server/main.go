@@ -317,7 +317,7 @@ func main() {
 			if len(preRoll) > maxPreRoll {
 				preRoll = preRoll[len(preRoll)-maxPreRoll:]
 			}
-			if rms > 2000 { // Change this value according to your room average rms peak, check first by testing mic.
+			if rms > 1000 { // Change this value according to your room average rms peak, check first by testing mic.
 				if !recording {
 					speechBuf = append(speechBuf, preRoll...)
 					preRoll = preRoll[:0]

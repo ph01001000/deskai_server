@@ -1,3 +1,13 @@
+# DeskAI
+
+## Demo
+
+[![DeskAI Demo](https://img.youtube.com/vi/0nwwkZTu8p0/maxresdefault.jpg)](https://youtu.be/0nwwkZTu8p0)
+
+*Click to watch the demo on YouTube.*
+
+---
+
 # INTRODUCTION
 
 This server acts as a middleware between clients (an ESP32 over Wi-Fi or USB serial, a laptop simulator, or anything that speaks the packet format) and AI models for STT, LLM, and TTS.
@@ -6,7 +16,7 @@ This server acts as a middleware between clients (an ESP32 over Wi-Fi or USB ser
 - Stores incoming audio in a pooled buffer and reads audio bytes in place.
 - Filters out silence using RMS energy detection with a rolling pre-roll buffer to keep word onsets from getting clipped.
 - Wraps the speech in a 44-byte WAV header and sends it to the STT provider.
-- Sends the transcribed text to Gemini to get a spoken-style response and a mood/music tag.
+- Sends the transcribed text to Gemini, which runs a function-calling agent loop (server vitals, music playback, speaker volume, allowlisted `systemctl` actions, and optional ESP32-C3 smart-home control) before returning a spoken-style response and a mood tag.
 - Strips the mood tag, sends clean text to TTS, and sends the mood + caption text to the client OLED.
 - Streams generated speech audio back to the client over UDP (or USB bridge).
 - Streams local MP3/FLAC tracks decoded in real-time via `ffmpeg` when asked for music or a specific vibe.
@@ -17,6 +27,8 @@ This server acts as a middleware between clients (an ESP32 over Wi-Fi or USB ser
 - [x] Go UDP server with buffer reuse (`sync.Pool`) and RMS silence detection
 - [x] VAD pre-roll buffer to prevent chopped speech onsets
 - [x] Swappable STT / TTS providers (Gemini, Groq/OpenAI cloud, or local `whisper.cpp` + Piper)
+- [x] Gemini function-calling agent loop with single-file tool registry (`tools.go`) and multi-tool chaining
+- [x] Optional ESP32-C3 smart-home HTTP node (2-channel 5V relay for light/fan + SG90 door servo)
 - [x] Dynamic I2S sample rate switching over the air (16k / 22.05k / 24k / 44.1k)
 - [x] Laptop mic simulator (`cmd/mockmic`)
 - [x] ESP32 I2S mic/speaker firmware (INMP441 + MAX98357A + 0.96" SSD1306 OLED)
@@ -35,7 +47,7 @@ This server acts as a middleware between clients (an ESP32 over Wi-Fi or USB ser
 - For ESP32: `arduino-cli` (or Arduino IDE) with the `esp32:esp32` core and libraries:
   - `Adafruit GFX Library`
   - `Adafruit SSD1306`
-  - *(Note: No external RoboEyes library needed; procedural eye rendering is built into the sketch).*
+  - *(Note: No external RoboEyes library needed; procedural eye rendering is built into the sketch. The optional ESP32-C3 smart-home node uses only built-in ESP32 core libraries.)*
 
 ---
 
@@ -109,13 +121,37 @@ Skips Wi-Fi completely and bridges `/dev/ttyUSB0` directly to `127.0.0.1:8000` w
    ```
 5. Wait for the startup chirp, then talk to it.
 
+### SMART-HOME NODE (ESP32-C3, OPTIONAL)
+
+The server can talk to an optional ESP32-C3 SuperMini node over LAN HTTP (`GET /status` and `GET /control?device=<light|fan|door|all>&action=<on|off|open|close|toggle>`). Smart-home tools are disabled by default and register automatically only when `SMARTHOME_URL` is set, so users without this board do not need to edit any code.
+
+1. Create `smart_home_http_firm/secrets.h` (gitignored) with your 2.4 GHz Wi-Fi credentials:
+   ```cpp
+   #pragma once
+   #define WIFI_SSID "your-2.4ghz-wifi"
+   #define WIFI_PASS "your-wifi-password"
+   ```
+   *(On Linux/macOS, you can reuse the main ESP32 credentials with `ln -s ../firmware/secrets.h smart_home_http_firm/secrets.h`.)*
+2. Compile and flash with USB CDC enabled:
+   ```bash
+   arduino-cli compile -u -p /dev/ttyACM0 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc smart_home_http_firm
+   ```
+3. Open the serial monitor (`arduino-cli monitor -p /dev/ttyACM0 -c baudrate=115200`) and grab the printed IP (or use `http://smarthome.local` if mDNS is configured).
+4. Export `SMARTHOME_URL` before starting the server:
+   ```bash
+   export SMARTHOME_URL="[http://192.168.1.42](http://192.168.1.42)"
+   cd server && go run .
+   ```
+
 ---
 
 # HOW IT WORKS
 
 ```text
-Wi-Fi Mode: ESP32 -> UDP (1033B) -------------------> Go sync.Pool + VAD -> STT -> Gemini -> TTS / ffmpeg -> UDP
+Wi-Fi Mode: ESP32 -> UDP (1033B) -------------------> Go sync.Pool + VAD -> STT -> Gemini Agent -> TTS / ffmpeg -> UDP
 USB Mode:   ESP32 -> UART (921600 + CRC16) -> usb_bridge.py -> UDP (127.0.0.1:8000) -> Go Server -> usb_bridge.py -> ESP32
+                                                                                          |
+                                                                                          +--> Tool Calls (ESP32-C3 HTTP, systemctl, music, vitals)
 ```
 
 ### 1. Packet Format (9-Byte Header + Payload)
@@ -153,7 +189,9 @@ When running over UART0 (`921600` baud, 8N1), each binary packet is wrapped to p
 ### 2. Server Design
 - **Buffer reuse (`sync.Pool`):** Packets are read into reused `1500`-byte buffers. `DecodePacket` slices the audio payload in place without allocating new memory per frame.
 - **VAD Pre-roll:** Audio volume is tracked via RMS. While idle, the server retains a rolling 4-packet history (~128 ms) so the opening syllable of a sentence isn't clipped when speech crosses the threshold.
-- **Smart DJ / Music Streaming:** `GetAvailableTracks` recursively scans `server/music/` (including artist/genre subdirectories). Gemini picks the best track based on user request or vibe (e.g. *"play something chill"* vs *"play metal"*), returns `[MUSIC:folder/song.ext]`, and `StreamMP3` feeds real-time chunks via `ffmpeg -re` over UDP.
+- **Agent Loop & Tool Registry (`gemini.go`, `tools.go`):** All Gemini tools live in a single plugin-style registry (server vitals, volume control, allowlisted `systemctl` actions, music streaming, and optional smart-home control). Gemini runs over an IPv4-only HTTP client with minimal thinking tokens for tool routing and can chain multiple actions in one turn (for example, closing the door, flipping the light, and starting a track from a single prompt).
+- **Smart-Home Fast-Path & HTTP Client:** Simple single-device switch phrases bypass Gemini locally when `control_smart_home` is registered. Non-keep-alive requests (`DisableKeepAlives: true`) paired with `WiFi.setSleep(false)` and `Connection: close` on the ESP32-C3 keep local hardware calls around 11-19ms.
+- **Smart DJ / Music Streaming:** `GetAvailableTracks` recursively scans `server/music/` (including artist/genre subdirectories). Gemini picks a matching track via tool call and `StreamMP3` feeds real-time chunks via `ffmpeg -re` over UDP.
 - **Push-to-Talk / Hardware Interrupt:** If the client sends `MsgTypeStop` (via the BOOT button), active music or speech is terminated immediately on the server, and the mic is opened for voice commands without waiting for silence timeouts.
 
 ### 3. ESP32 Firmware Design
@@ -172,7 +210,9 @@ When running over UART0 (`921600` baud, 8N1), each binary packet is wrapped to p
 
 ---
 
-# HARDWARE WIRING (ESP32)
+# HARDWARE WIRING
+
+### DeskAI Node (ESP32-WROOM)
 
 | Module | Pins | Power |
 | :--- | :--- | :--- |
@@ -180,6 +220,16 @@ When running over UART0 (`921600` baud, 8N1), each binary packet is wrapped to p
 | **MAX98357A** (I2S Amp) | `BCLK=26`, `LRC=25`, `DIN=27` | `5V / VIN` |
 | **SSD1306** (0.96" I2C OLED) | `SDA=21`, `SCL=22` | `3.3V` |
 | **BOOT Button** (Push-to-Talk / Stop) | `GPIO 0` (Built onto dev board) | Internal Pull-Up |
+
+### Smart-Home Node (ESP32-C3 SuperMini, Optional)
+
+| Module | Pins | Power |
+| :--- | :--- | :--- |
+| **Relay IN1** (K1 - Light, Active-LOW) | `GPIO 3` | Relay `VCC` -> ESP32 `5V`, `GND` -> Common GND |
+| **Relay IN2** (K2 - 5V Fan, Active-LOW) | `GPIO 4` | Relay `VCC` -> ESP32 `5V`, `GND` -> Common GND |
+| **SG90 Servo** (Door Latch) | `GPIO 5` (50 Hz PWM) | Separate 4xAA + 1000uF cap load rail |
+
+*(The LED, fan, and servo run off the separate 4xAA + 1000uF load rail with a shared common `GND` to the ESP32-C3, kept isolated from the ESP32 `5V` pin.)*
 
 ---
 
@@ -189,29 +239,33 @@ When running over UART0 (`921600` baud, 8N1), each binary packet is wrapped to p
 deskai/
 ├── .gitignore
 ├── README.md
-├── usb_bridge.py             # CRC-16 framed USB-serial <-> localhost UDP bridge
+├── usb_bridge.py                      # CRC-16 framed USB-serial <-> localhost UDP bridge
 ├── firmware/
-│   ├── firmware.ino          # ESP32 FreeRTOS audio + transport + procedural OLED firmware
-│   ├── protocol.h            # Packed C structs matching Go wire format
-│   ├── usb_transport.h       # Compile-time USB serial transport (921600 baud + CRC-16)
-│   └── secrets.h             # Local Wi-Fi & server IP (gitignored)
+│   ├── firmware.ino                   # ESP32 FreeRTOS audio + transport + procedural OLED firmware
+│   ├── protocol.h                     # Packed C structs matching Go wire format
+│   ├── usb_transport.h                # Compile-time USB serial transport (921600 baud + CRC-16)
+│   └── secrets.h                      # Local Wi-Fi & server IP (gitignored)
+├── smart_home_http_firm/              # Optional ESP32-C3 smart-home HTTP node
+│   ├── smart_home_http_firm.ino       # Relay (light/fan) + SG90 servo HTTP server
+│   └── secrets.h                      # Local Wi-Fi credentials (gitignored or symlinked)
 └── server/
     ├── .env.example
-    ├── config.go             # First-run interactive .env setup wizard
+    ├── config.go                      # First-run interactive .env setup wizard
     ├── go.mod
-    ├── main.go               # UDP loop, sync.Pool, VAD, aiWorker, streamMusic, PTT
-    ├── music/                # Audio library for streaming (.mp3, .flac, etc.)
-    ├── protocol/protocol.go  # Binary packet encode/decode + message constants
-    ├── audio/wav.go          # RMS calculator and 44-byte WAV header builder
+    ├── main.go                        # UDP loop, sync.Pool, VAD, aiWorker, streamMusic, PTT
+    ├── music/                         # Audio library for streaming (.mp3, .flac, etc.)
+    ├── protocol/protocol.go           # Binary packet encode/decode + message constants
+    ├── audio/wav.go                   # RMS calculator and 44-byte WAV header builder
     ├── ai/
-    │   ├── provider.go       # STTProvider / TTSProvider interfaces & factory
-    │   ├── pipeline.go       # Speech -> Gemini -> track selection -> TTS pipeline
-    │   ├── gemini.go         # Gemini LLM client with vibe-matching music prompt
-    │   ├── music.go          # Recursive audio scanner + real-time ffmpeg streamer
-    │   ├── stt_gemini.go     # Gemini STT
-    │   ├── stt_whisper.go    # Whisper HTTP client (local whisper.cpp & cloud)
-    │   ├── tts_gemini.go     # Gemini TTS
-    │   ├── tts_cloud.go      # Cloud TTS HTTP client
-    │   └── tts_piper.go      # Local Piper subprocess TTS
-    └── cmd/mockmic/main.go   # Local WAV-over-UDP client simulator
+    │   ├── provider.go                # STTProvider / TTSProvider interfaces & factory
+    │   ├── pipeline.go                # Speech -> Gemini agent -> TTS pipeline
+    │   ├── gemini.go                  # Gemini function-calling agent loop + local smart-home fast-path
+    │   ├── tools.go                   # Single-file tool registry (vitals, music, volume, systemctl, smart home)
+    │   ├── music.go                   # Recursive audio scanner + real-time ffmpeg streamer
+    │   ├── stt_gemini.go              # Gemini STT
+    │   ├── stt_whisper.go             # Whisper HTTP client (local whisper.cpp & cloud)
+    │   ├── tts_gemini.go              # Gemini TTS
+    │   ├── tts_cloud.go               # Cloud TTS HTTP client
+    │   └── tts_piper.go               # Local Piper subprocess TTS
+    └── cmd/mockmic/main.go            # Local WAV-over-UDP client simulator
 ```
